@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>训练集群调度模拟</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin:0; font:13px/1.5 -apple-system, "PingFang SC", sans-serif; background:#0f1115; color:#dde1e6; }
+  header { padding:10px 16px; background:#171a21; border-bottom:1px solid #262b36; display:flex; gap:16px; align-items:center; flex-wrap:wrap; }
+  header h1 { font-size:15px; margin:0; font-weight:600; }
+  select, button, label.ck { background:#22262f; color:#dde1e6; border:1px solid #363c4a; border-radius:6px; padding:4px 10px; font-size:13px; cursor:pointer; }
+  label.ck { cursor:pointer; display:flex; align-items:center; gap:4px; }
+  .tabs { display:flex; gap:4px; }
+  .tabs button.active { background:#2f6fed; border-color:#2f6fed; color:#fff; }
+  #summary { display:flex; gap:18px; padding:8px 16px; background:#14171d; border-bottom:1px solid #262b36; flex-wrap:wrap; font-variant-numeric:tabular-nums; }
+  #summary b { color:#8ab4ff; font-weight:600; }
+  #summary .bad { color:#ff6b6b; }
+  #wrap { position:relative; }
+  #canvas-scroll { overflow:auto; height:calc(100vh - 150px); position:relative; }
+  canvas { display:block; }
+  #tooltip { position:fixed; pointer-events:none; background:#1e222b; border:1px solid #3a4150; border-radius:6px; padding:8px 10px; font-size:12px; display:none; z-index:10; max-width:320px; box-shadow:0 4px 16px rgba(0,0,0,.5); }
+  #legend { display:flex; gap:14px; padding:6px 16px; background:#14171d; border-bottom:1px solid #262b36; font-size:12px; align-items:center; flex-wrap:wrap; }
+  .sw { display:inline-block; width:12px; height:12px; border-radius:3px; margin-right:5px; vertical-align:-2px; }
+  table { border-collapse:collapse; width:100%; font-size:12px; font-variant-numeric:tabular-nums; }
+  th, td { padding:5px 8px; text-align:right; border-bottom:1px solid #232833; white-space:nowrap; }
+  th { position:sticky; top:0; background:#171a21; cursor:pointer; user-select:none; }
+  td.l, th.l { text-align:left; }
+  tr:hover td { background:#1b1f27; }
+  .panel { padding:12px 16px; overflow:auto; height:calc(100vh - 110px); }
+  .hidden { display:none !important; }
+  .neg { color:#ff6b6b; } .pos { color:#51cf66; }
+  h3 { margin:14px 0 8px; font-size:14px; }
+  .note { color:#8b93a3; font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>训练集群调度模拟</h1>
+  <div class="tabs">
+    <button id="tab-timeline" class="active">时间线</button>
+    <button id="tab-compare">策略对比</button>
+    <button id="tab-recommend">检查点推荐</button>
+  </div>
+  <span id="ctl">
+    策略 <select id="policy">
+      <option value="priority-cards">只看优先级+卡数(现状)</option>
+      <option value="checkpoint">看离上次存档时间</option>
+      <option value="remaining">看剩余步数</option>
+      <option value="notify">先存档再让出</option>
+    </select>
+    <label class="ck"><input type="checkbox" id="protect" checked> 防饿死</label>
+    <button id="run">运行</button>
+  </span>
+</header>
+
+<div id="view-timeline">
+  <div id="summary"></div>
+  <div id="legend">
+    <span><span class="sw" style="background:#2f6fed"></span>P0 训练</span>
+    <span><span class="sw" style="background:#2f9e6e"></span>P1 训练</span>
+    <span><span class="sw" style="background:#c9a227"></span>P2 训练</span>
+    <span><span class="sw" style="background:#b04fd8"></span>P3 训练</span>
+    <span><span class="sw" style="background:#4a5261"></span>存档中</span>
+    <span><span class="sw" style="background:#8a6d3b"></span>恢复/加载</span>
+    <span><span class="sw" style="background:#d8a04f"></span>存最后一档(notify)</span>
+    <span><span class="sw" style="background:#e03131"></span>被抢占丢失的工作</span>
+    <span class="note">滚轮缩放 · 拖动平移 · ▼=抢占事件 · 悬停看详情</span>
+  </div>
+  <div id="canvas-scroll"><canvas id="cv"></canvas></div>
+  <div class="panel" id="jobs-panel" style="height:auto;max-height:40vh">
+    <h3>损失最大的任务(点击定位)</h3>
+    <table id="jobs-table"><thead><tr>
+      <th class="l">ID</th><th class="l">优先级</th><th>卡数</th><th>被抢次数</th>
+      <th>丢失步数</th><th>丢失卡时</th><th>恢复卡时</th><th>最长无存档(h)</th><th>排队(s)</th>
+    </tr></thead><tbody></tbody></table>
+  </div>
+</div>
+
+<div id="view-compare" class="panel hidden">
+  <h3>四种挑谁让位的规则,真跑对比(防饿死开启)</h3>
+  <table id="compare-table"><thead><tr>
+    <th class="l">策略</th><th>抢占次数</th><th>丢失卡时</th><th>存档卡时</th><th>让位存档卡时</th><th>恢复卡时</th>
+    <th>总浪费卡时</th><th>预测丢失卡时</th><th>高优均等待(s)</th><th>高优最长等待(s)</th><th>最长无进展(h)</th>
+  </tr></thead><tbody></tbody></table>
+  <p class="note">预测丢失卡时 = Σ(任务被抢次数 × 存档间隔/2 × 每步耗时 × 卡数),与实测丢失卡时对照。</p>
+</div>
+
+<div id="view-recommend" class="panel hidden">
+  <h3>按被抢概率推荐检查点间隔(τ* = √(2·存档耗时/被抢率))</h3>
+  <div id="rec-summary"></div>
+  <table id="rec-table"><thead><tr>
+    <th class="l">ID</th><th class="l">优先级</th><th>卡数</th><th>被抢次数</th>
+    <th>原间隔(min)</th><th>推荐间隔(min)</th><th>预测丢失步数</th><th>实际丢失步数</th><th>误差</th>
+  </tr></thead><tbody></tbody></table>
+</div>
+
+<div id="tooltip"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const prioColors = ["#2f6fed","#2f9e6e","#c9a227","#b04fd8"];
+const kindColors = { ckpt:"#4a5261", restore:"#8a6d3b", drain:"#d8a04f", lost:"#e03131" };
+const prioNames = ["P0-low","P1-mid","P2-high","P3-urgent"];
+let result = null, view = {x0:0, pxPerSec:0.05, laneH:7};
+
+// ---- tabs ----
+for (const name of ["timeline","compare","recommend"]) {
+  $("#tab-"+name).onclick = () => {
+    for (const n of ["timeline","compare","recommend"]) {
+      $("#view-"+n).classList.toggle("hidden", n!==name);
+      $("#tab-"+n).classList.toggle("active", n===name);
+    }
+    $("#ctl").style.display = name==="timeline" ? "" : "none";
+    if (name==="compare") loadCompare();
+    if (name==="recommend") loadRecommend();
+  };
+}
+
+async function run() {
+  const p = $("#policy").value, prot = $("#protect").checked ? "1" : "0";
+  $("#run").textContent = "运行中…";
+  const r = await fetch(`/api/run?policy=${p}&protect=${prot}`);
+  result = await r.json();
+  $("#run").textContent = "运行";
+  view.x0 = 0;
+  view.pxPerSec = ($("#canvas-scroll").clientWidth - 80) / result.horizon;
+  renderSummary(); renderJobsTable(); draw();
+}
+$("#run").onclick = run;
+
+function fmtH(sec){ return (sec/3600).toFixed(1); }
+function fmtT(t){ const h=Math.floor(t/3600), m=Math.floor(t%3600/60); return `${h}h${String(m).padStart(2,"0")}m`; }
+
+function renderSummary() {
+  const s = result.summary;
+  $("#summary").innerHTML = [
+    ["总浪费卡时", s.wasteCardHours.toFixed(1), true],
+    ["丢失卡时", s.lostCardHours.toFixed(1), true],
+    ["存档卡时", s.ckptCardHours.toFixed(1)],
+    ["恢复卡时", s.restoreCardHours.toFixed(1)],
+    ["抢占次数", s.preemptions],
+    ["高优均等待", s.highWaitAvg.toFixed(0)+"s"],
+    ["高优最长等待", s.highWaitMax.toFixed(0)+"s"],
+    ["单任务最多被抢", s.maxPreemptions],
+    ["最长无进展", s.maxGapHours.toFixed(2)+"h"],
+    ["GPU利用率", (100*s.gpuUtilization).toFixed(1)+"%"],
+  ].map(([k,v,bad]) => `<span>${k} <b class="${bad?'bad':''}">${v}</b></span>`).join("");
+}
+
+function renderJobsTable() {
+  const tb = $("#jobs-table tbody");
+  const js = [...result.jobs].sort((a,b)=>b.lostCardSec-a.lostCardSec).slice(0,30);
+  tb.innerHTML = js.map(j=>`<tr data-id="${j.id}" style="cursor:pointer">
+    <td class="l">#${j.id}</td><td class="l">${prioNames[j.priority]}</td><td>${j.cards}</td>
+    <td>${j.preemptions}</td><td>${Math.round(j.lostSteps)}</td>
+    <td class="${j.lostCardSec>0?'neg':''}">${(j.lostCardSec/3600).toFixed(2)}</td>
+    <td>${(j.restoreCardSec/3600).toFixed(2)}</td><td>${(j.maxGap/3600).toFixed(2)}</td>
+    <td>${Math.round(j.queueSec)}</td></tr>`).join("");
+  tb.querySelectorAll("tr").forEach(tr => tr.onclick = () => {
+    const j = result.jobs[+tr.dataset.id];
+    const iv = j.intervals.find(i=>i.k==="lost") || j.intervals[0];
+    if (!iv) return;
+    view.pxPerSec = Math.max(view.pxPerSec, 0.5);
+    view.x0 = Math.max(0, iv.s - 300);
+    draw();
+    $("#canvas-scroll").scrollTop = Math.max(0, iv.g*view.laneH - 100);
+    highlight = j.id; draw();
+  });
+}
+
+// ---- timeline canvas ----
+const cv = $("#cv"), ctx = cv.getContext("2d"), scroll = $("#canvas-scroll");
+let highlight = -1;
+
+function draw() {
+  if (!result) return;
+  const W = scroll.clientWidth, H = result.numGPUs*view.laneH + 30;
+  const dpr = window.devicePixelRatio||1;
+  cv.width = W*dpr; cv.height = H*dpr; cv.style.width = W+"px"; cv.style.height = H+"px";
+  ctx.setTransform(dpr,0,0,dpr,0,0);
+  ctx.fillStyle = "#0f1115"; ctx.fillRect(0,0,W,H);
+  const X = t => (t - view.x0)*view.pxPerSec;
+  const t0 = view.x0, t1 = view.x0 + W/view.pxPerSec;
+
+  // time axis
+  ctx.strokeStyle = "#262b36"; ctx.fillStyle = "#8b93a3"; ctx.font = "10px sans-serif"; ctx.textAlign="center";
+  const step = niceStep(60/view.pxPerSec);
+  for (let t = Math.floor(t0/step)*step; t < t1; t += step) {
+    const x = X(t);
+    ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H); ctx.stroke();
+    ctx.fillText(fmtT(t), x, 12);
+  }
+  // lane separators every 64 GPUs
+  ctx.strokeStyle = "#1a1e26";
+  for (let g=0; g<=result.numGPUs; g+=64){ ctx.beginPath(); ctx.moveTo(0,20+g*view.laneH); ctx.lineTo(W,20+g*view.laneH); ctx.stroke(); }
+
+  // job intervals
+  for (const j of result.jobs) {
+    const col = prioColors[j.priority];
+    for (const iv of j.intervals) {
+      if (iv.e < t0 || iv.s > t1) continue;
+      const x = X(iv.s), w = Math.max((iv.e-iv.s)*view.pxPerSec, iv.k==="lost"?1.5:0.7);
+      const y = 20 + iv.g*view.laneH, h = iv.n*view.laneH - 0.5;
+      ctx.fillStyle = iv.k==="train" ? col : kindColors[iv.k];
+      if (j.id===highlight) { ctx.globalAlpha = 1; } else if (highlight>=0) { ctx.globalAlpha = 0.35; }
+      ctx.fillRect(x, y, w, h);
+      ctx.globalAlpha = 1;
+    }
+  }
+  // preemption event markers
+  ctx.fillStyle = "#ff8787";
+  for (const p of result.preemptions) {
+    if (p.t < t0 || p.t > t1) continue;
+    const x = X(p.t);
+    ctx.beginPath(); ctx.moveTo(x,16); ctx.lineTo(x-4,8); ctx.lineTo(x+4,8); fill();
+  }
+  function fill(){ ctx.fill(); }
+}
+
+function niceStep(target){
+  const steps=[60,300,600,1800,3600,7200,21600,43200];
+  for (const s of steps) if (s>=target) return s;
+  return 86400;
+}
+
+// pan & zoom
+let drag=null;
+cv.addEventListener("mousedown", e=>{ drag={x:e.clientX, x0:view.x0}; });
+window.addEventListener("mousemove", e=>{
+  if (drag){ view.x0 = Math.max(0, drag.x0 - (e.clientX-drag.x)/view.pxPerSec); draw(); }
+});
+window.addEventListener("mouseup", ()=>drag=null);
+cv.addEventListener("wheel", e=>{
+  e.preventDefault();
+  const rect = cv.getBoundingClientRect();
+  const t = view.x0 + (e.clientX-rect.left)/view.pxPerSec;
+  view.pxPerSec = Math.min(20, Math.max(0.001, view.pxPerSec * (e.deltaY<0?1.25:0.8)));
+  view.x0 = Math.max(0, t - (e.clientX-rect.left)/view.pxPerSec);
+  draw();
+}, {passive:false});
+
+// tooltip
+const tip = $("#tooltip");
+cv.addEventListener("mousemove", e=>{
+  if (!result || drag) { tip.style.display="none"; return; }
+  const rect = cv.getBoundingClientRect();
+  const t = view.x0 + (e.clientX-rect.left)/view.pxPerSec;
+  const g = Math.floor((e.clientY-rect.top-20)/view.laneH);
+  let found=null, fiv=null;
+  if (g>=0 && g<result.numGPUs) {
+    for (const j of result.jobs) for (const iv of j.intervals) {
+      if (g>=iv.g && g<iv.g+iv.n && t>=iv.s && t<=iv.e) { found=j; fiv=iv; break; }
+    }
+  }
+  if (found) {
+    const kn={train:"训练",ckpt:"存档",restore:"恢复/加载",drain:"让位存档",lost:"丢失"}[fiv.k];
+    tip.innerHTML = `<b>#${found.id}</b> ${prioNames[found.priority]} · ${found.cards}卡 · ${kn}<br>
+      区间 ${fmtT(fiv.s)} → ${fmtT(fiv.e)} (${((fiv.e-fiv.s)/60).toFixed(1)}min)<br>
+      被抢 ${found.preemptions} 次 · 丢失 ${Math.round(found.lostSteps)} 步 · 丢失 ${(found.lostCardSec/3600).toFixed(2)} 卡时`;
+    tip.style.display="block";
+    tip.style.left = (e.clientX+14)+"px"; tip.style.top = (e.clientY+14)+"px";
+  } else tip.style.display="none";
+});
+cv.addEventListener("mouseleave", ()=>tip.style.display="none");
+window.addEventListener("resize", draw);
+
+// ---- compare ----
+let compareLoaded=false;
+async function loadCompare(){
+  if (compareLoaded) return; compareLoaded=true;
+  const sums = await (await fetch("/api/compare")).json();
+  $("#compare-table tbody").innerHTML = sums.map(s=>`<tr>
+    <td class="l">${s.policy}</td><td>${s.preemptions}</td>
+    <td class="neg">${s.lostCardHours.toFixed(1)}</td><td>${s.ckptCardHours.toFixed(1)}</td>
+    <td>${s.drainCardHours.toFixed(1)}</td><td>${s.restoreCardHours.toFixed(1)}</td>
+    <td><b>${s.wasteCardHours.toFixed(1)}</b></td><td>${s.predLostCardHours.toFixed(1)}</td>
+    <td>${s.highWaitAvg.toFixed(0)}</td><td>${s.highWaitMax.toFixed(0)}</td>
+    <td>${s.maxGapHours.toFixed(2)}</td></tr>`).join("");
+}
+
+// ---- recommend ----
+let recLoaded=false;
+async function loadRecommend(){
+  if (recLoaded) return; recLoaded=true;
+  const rep = await (await fetch("/api/recommend")).json();
+  $("#rec-summary").innerHTML = `<p>总浪费卡时(丢失+存档+恢复):默认间隔 <b>${rep.oldWasteCardH.toFixed(1)}</b> → 推荐间隔 <b class="pos">${rep.newWasteCardH.toFixed(1)}</b>
+    (降 ${(100*(rep.oldWasteCardH-rep.newWasteCardH)/rep.oldWasteCardH).toFixed(1)}%)<br>
+    预测丢失步数合计 ${Math.round(rep.totPredLostSteps)} vs 实际 ${Math.round(rep.totActLostSteps)} ·
+    预测丢失卡时 ${rep.totPredLostCardH.toFixed(1)} vs 实际 ${rep.totActLostCardH.toFixed(1)}</p>`;
+  const js = [...rep.jobs].filter(j=>j.preemptions>0).sort((a,b)=>b.lostSteps-a.lostSteps).slice(0,50);
+  $("#rec-table tbody").innerHTML = js.map(j=>{
+    const err = j.predictedLostSteps>0 ? (100*(j.lostSteps-j.predictedLostSteps)/j.predictedLostSteps).toFixed(0)+"%" : "—";
+    return `<tr><td class="l">#${j.id}</td><td class="l">${prioNames[j.priority]}</td><td>${j.cards}</td><td>${j.preemptions}</td>
+    <td>${(j.ckptInterval*j.stepTime/60).toFixed(0)}</td><td><b>${(j.recommendedInterval*j.stepTime/60).toFixed(0)}</b></td>
+    <td>${Math.round(j.predictedLostSteps)}</td><td>${Math.round(j.lostSteps)}</td><td>${err}</td></tr>`;
+  }).join("");
+}
+
+run();
+</script>
+</body>
+</html>
